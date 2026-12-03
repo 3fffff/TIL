@@ -1,0 +1,630 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Helium 1000-Row Table Benchmark</title>
+</head>
+
+<body>
+
+  <file-drop-zone id="myDropZone" hint="Drag & Drop files here" accent-color="blueviolet"></file-drop-zone>
+
+  <script type="module">
+
+    /**
+     * Lazy text reader for Blob/File with streaming decoding
+     * Supports line-by-line or chunked reading with encoding control
+     */
+    class LazyTextReader {
+      /**
+       * @param {Blob} blob - File or Blob to read
+       * @param {Object} options
+       * @param {string} [options.encoding='utf-8'] - Text encoding
+       * @param {number} [options.chunkSize=65536] - Bytes to read per chunk (must be multiple of 2 for UTF-16)
+       * @param {boolean} [options.streamLines=true] - Enable line streaming via async iterator
+       */
+      constructor(blob, {
+        encoding = 'utf-8',
+        chunkSize = 65536,
+        streamLines = true
+      } = {}) {
+        this.blob = blob;
+        this.encoding = encoding;
+        this.chunkSize = chunkSize;
+        this.streamLines = streamLines;
+
+        this._position = 0;
+        this._decoder = new TextDecoder(encoding, { stream: true });
+        this._buffer = ''; // Hold incomplete lines between chunks
+        this._eof = false;
+      }
+
+      /**
+       * Read next raw byte chunk from file
+       * @private
+       */
+      async _readNextByteChunk() {
+        if (this._position >= this.blob.size) return null;
+
+        const end = Math.min(this._position + this.chunkSize, this.blob.size);
+        const slice = this.blob.slice(this._position, end);
+        const buffer = await slice.arrayBuffer();
+
+        this._position = end;
+        return buffer;
+      }
+
+      /**
+       * Decode bytes to string, handling multi-byte character boundaries
+       * @private
+       */
+      _decodeWithFallback(bytes) {
+        try {
+          // Try decoding the chunk
+          return this._decoder.decode(bytes, { stream: true });
+        } catch (e) {
+          // Fallback: if decoding fails (e.g., truncated multi-byte char), 
+          // read a few more bytes to complete the character
+          console.warn('Decode boundary issue, reading extra bytes...');
+          return this._decoder.decode(bytes, { stream: true });
+        }
+      }
+
+      /**
+       * Read next chunk of text (not necessarily a full line)
+       * @returns {Promise<string|null>} Decoded text chunk or null at EOF
+       */
+      async readChunk() {
+        if (this._eof) return null;
+
+        const bytes = await this._readNextByteChunk();
+        if (!bytes) {
+          // Final flush of decoder
+          const final = this._decoder.decode();
+          this._eof = true;
+          return final || null;
+        }
+
+        return this._decodeWithFallback(bytes);
+      }
+
+      /**
+       * Read a single line (stops at \n, \r\n, or \r)
+       * @returns {Promise<string|null>} Next line or null at EOF
+       */
+      async readLine() {
+        while (!this._eof) {
+          // Check if we have a complete line in buffer
+          const lineEnd = this._buffer.search(/\r\n|\r|\n/);
+          if (lineEnd !== -1) {
+            const line = this._buffer.slice(0, lineEnd);
+            // Skip the line terminator (handle \r\n, \r, or \n)
+            const terminatorLength = this._buffer[lineEnd] === '\r' && this._buffer[lineEnd + 1] === '\n' ? 2 : 1;
+            this._buffer = this._buffer.slice(lineEnd + terminatorLength);
+            return line;
+          }
+
+          // Need more data - read next chunk
+          const chunk = await this.readChunk();
+          if (chunk) {
+            this._buffer += chunk;
+          }
+        }
+
+        // EOF: return remaining buffer if any
+        if (this._buffer.length > 0) {
+          const line = this._buffer;
+          this._buffer = '';
+          return line;
+        }
+
+        return null;
+      }
+
+      /**
+       * Async iterator: yield lines one-by-one (memory efficient!)
+       * Usage: for await (const line of reader) { ... }
+       */
+      async *[Symbol.asyncIterator]() {
+        let line;
+        while ((line = await this.readLine()) !== null) {
+          yield line;
+        }
+        // Cleanup decoder
+        this._decoder.decode(); // flush
+      }
+
+      /**
+       * Read N lines at once (useful for batch processing)
+       * @param {number} count - Number of lines to read
+       * @returns {Promise<string[]>} Array of lines (may be < count at EOF)
+       */
+      async readLines(count) {
+        const lines = [];
+        for (let i = 0; i < count; i++) {
+          const line = await this.readLine();
+          if (line === null) break;
+          lines.push(line);
+        }
+        return lines;
+      }
+
+      /**
+       * Get current read position (bytes)
+       */
+      get position() {
+        return this._position;
+      }
+
+      /**
+       * Get total file size
+       */
+      get size() {
+        return this.blob.size;
+      }
+
+      /**
+       * Check if end of file reached
+       */
+      get eof() {
+        return this._eof && this._buffer.length === 0;
+      }
+
+      /**
+       * Reset reader to start (recreates decoder)
+       */
+      reset() {
+        this._position = 0;
+        this._decoder = new TextDecoder(this.encoding, { stream: true });
+        this._buffer = '';
+        this._eof = false;
+      }
+    }
+
+    export class LazyAviFrameReader {
+      /**
+       * @param {Blob} blob - AVI file or Blob
+       * @param {Object} options
+       * @param {number} [options.chunkSize=4194304] 
+       * @param {boolean} [options.copyFrames=false] 
+       */
+      constructor(
+        blob,
+        { chunkSize = 4 * 1024 * 1024, copyFrames = false } = {}
+      ) {
+        this.blob = blob;
+        this.chunkSize = chunkSize;
+        this.copyFrames = copyFrames;
+        this.reset();
+      }
+
+      chunkSize;
+      copyFrames;
+
+      _filePos;
+      _buffer;
+      _bufOffset;
+      _bufLength;
+
+      _moviInitialized;
+      _moviEnd;
+      _frameIndex;
+      _eof;
+
+      /**
+       * loading next block
+       */
+      async _fillBuffer(minBytesNeeded) {
+        if (this._bufLength >= minBytesNeeded) return true;
+        if (this._filePos >= this.blob.size) return false;
+
+        const unread = this._bufLength;
+        const readSize = Math.max(this.chunkSize, minBytesNeeded - unread);
+        const end = Math.min(this._filePos + readSize, this.blob.size);
+
+        const sliceBuf = await this.blob.slice(this._filePos, end).arrayBuffer();
+        const nextChunk = new Uint8Array(sliceBuf);
+        this._filePos = end;
+
+        if (unread === 0) {
+          this._buffer = nextChunk;
+        } else {
+          // unread tail move  to next block
+          const combined = new Uint8Array(unread + nextChunk.length);
+          combined.set(this._buffer.subarray(this._bufOffset, this._bufOffset + unread), 0);
+          combined.set(nextChunk, unread);
+          this._buffer = combined;
+        }
+
+        this._bufOffset = 0;
+        this._bufLength = this._buffer.length;
+        return this._bufLength >= minBytesNeeded;
+      }
+
+      _consume(bytes) {
+        this._bufOffset += bytes;
+        this._bufLength -= bytes;
+      }
+
+      async _skipBytes(bytesToSkip) {
+        if (bytesToSkip <= this._bufLength) {
+          this._consume(bytesToSkip);
+        } else {
+          const remainingToSkip = bytesToSkip - this._bufLength;
+          this._filePos = Math.min(this._filePos + remainingToSkip, this.blob.size);
+          this._bufOffset = 0;
+          this._bufLength = 0;
+        }
+      }
+
+      _readFourCC(relOffset = 0) {
+        const p = this._bufOffset + relOffset;
+        return String.fromCharCode(
+          this._buffer[p],
+          this._buffer[p + 1],
+          this._buffer[p + 2],
+          this._buffer[p + 3]
+        );
+      }
+
+      _readUint32(relOffset = 0) {
+        const p = this._bufOffset + relOffset;
+        return (
+          (this._buffer[p] |
+            (this._buffer[p + 1] << 8) |
+            (this._buffer[p + 2] << 16) |
+            (this._buffer[p + 3] << 24)) >>>
+          0
+        );
+      }
+
+      async _initMovi() {
+        if (!(await this._fillBuffer(12))) {
+          throw new Error('file is small AVI');
+        }
+        if (this._readFourCC(0) !== 'RIFF' || this._readFourCC(8) !== 'AVI ') {
+          throw new Error('incorrect header RIFF/AVI');
+        }
+        this._consume(12);
+
+        while (await this._fillBuffer(8)) {
+          const id = this._readFourCC(0);
+          const size = this._readUint32(4);
+
+          if (id === 'LIST') {
+            if (!(await this._fillBuffer(12))) break;
+            if (this._readFourCC(8) === 'movi') {
+              const absolutePos = this._filePos - this._bufLength;
+              this._moviEnd = absolutePos + 8 + size;
+              this._consume(12);
+              this._moviInitialized = true;
+              return;
+            }
+          }
+
+          //skip headers (hdrl, JUNK) 
+          await this._skipBytes(8 + size + (size % 2));
+        }
+
+        throw new Error('Блок данных movi не найден');
+      }
+
+      async readFrame() {
+        if (this._eof) return null;
+        if (!this._moviInitialized) {
+          await this._initMovi();
+        }
+
+        while (await this._fillBuffer(8)) {
+          const absolutePos = this._filePos - this._bufLength;
+          if (absolutePos >= this._moviEnd) {
+            this._eof = true;
+            return null;
+          }
+
+          const id = this._readFourCC(0);
+          const size = this._readUint32(4);
+
+          if (id === 'LIST') {
+            this._consume(12);
+            continue;
+          }
+
+          const paddedSize = size + (size % 2);
+          const totalChunkSize = 8 + paddedSize;
+
+          // (xxdc or xxdb)
+          const b2 = this._buffer[this._bufOffset + 2];
+          const b3 = this._buffer[this._bufOffset + 3];
+          const isVideo = b2 === 0x64 && (b3 === 0x63 || b3 === 0x62); // 'dc' или 'db'
+
+          if (isVideo && size > 0) {
+            if (!(await this._fillBuffer(totalChunkSize))) {
+              this._eof = true;
+              return null;
+            }
+
+            const start = this._bufOffset + 8;
+            const rawSlice = this._buffer.subarray(start, start + size);
+            const data = this.copyFrames ? rawSlice.slice() : rawSlice;
+
+            this._consume(totalChunkSize);
+
+            return {
+              index: this._frameIndex++,
+              chunkId: id,
+              data,
+            };
+          }
+
+          // audiochunk (xxwb) skip
+          await this._skipBytes(totalChunkSize);
+        }
+
+        this._eof = true;
+        return null;
+      }
+
+      async readFrames(count) {
+        const frames = [];
+        const prevCopy = this.copyFrames;
+        this.copyFrames = true;
+
+        try {
+          for (let i = 0; i < count; i++) {
+            const frame = await this.readFrame();
+            if (frame === null) break;
+            frames.push(frame);
+          }
+        } finally {
+          this.copyFrames = prevCopy;
+        }
+        return frames;
+      }
+
+      async *[Symbol.asyncIterator]() {
+        let frame;
+        while ((frame = await this.readFrame()) !== null) {
+          yield frame;
+        }
+      }
+
+      get position() {
+        return this._filePos - this._bufLength;
+      }
+
+      get size() {
+        return this.blob.size;
+      }
+
+      get eof() {
+        return this._eof;
+      }
+
+      reset() {
+        this._filePos = 0;
+        this._buffer = new Uint8Array(0);
+        this._bufOffset = 0;
+        this._bufLength = 0;
+        this._moviInitialized = false;
+        this._moviEnd = 0;
+        this._frameIndex = 0;
+        this._eof = false;
+      }
+    }
+
+
+    class FileDropZone extends HTMLElement {
+      constructor() {
+        super();
+        this._shadow = this.attachShadow({ mode: 'open' });
+      }
+
+      static get observedAttributes() {
+        return ['hint', 'accent-color', 'width', 'height'];
+      }
+
+      connectedCallback() {
+        this.render();
+        this.setupEventListeners();
+      }
+
+      disconnectedCallback() {
+        this.cleanupEventListeners();
+      }
+
+      attributeChangedCallback(name, oldValue, newValue) {
+        if (oldValue !== newValue && this._shadow.root) {
+          this.render(); // Re-render when attributes change
+        }
+      }
+
+      render() {
+        const hint = this.getAttribute('hint') || 'Drag & Drop files here';
+        const accent = this.getAttribute('accent-color') || 'blueviolet';
+        const width = this.getAttribute('width') || '200px';
+        const height = this.getAttribute('height') || '100px';
+
+        this._shadow.innerHTML = `
+          <style>
+            :host {
+              display: inline-block;
+              font-family: system-ui, sans-serif;
+            }
+            #drop-zone {
+              width: ${width};
+              height: ${height};
+              background: ${accent};
+              color: white;
+              margin: 10px;
+              padding: 10px;
+              border-radius: 8px;
+              display: flex;
+              align-items: center;
+              justify-content: center;
+              text-align: center;
+              transition: border-radius 0.2s, box-shadow 0.2s;
+              box-sizing: border-box;
+              cursor: pointer;
+              user-select: none;
+            }
+            #drop-zone.highlight {
+              border-radius: 20px;
+              box-shadow: 0 0 0 3px rgba(255,255,255,0.5);
+            }
+            #drop-zone p {
+              margin: 0;
+              pointer-events: none;
+            }
+            ::slotted(*) {
+              /* Allow slotted content to be styled externally if needed */
+            }
+          </style>
+          <div id="drop-zone">
+            <p><slot name="hint">${hint}</slot></p>
+          </div>
+        `;
+        this._dropZone = this._shadow.getElementById('drop-zone');
+      }
+
+      setupEventListeners() {
+        const events = ['dragenter', 'dragover', 'dragleave', 'drop', 'click'];
+        events.forEach(evt => {
+          this._dropZone.addEventListener(evt, this._preventDefaults, false);
+        });
+
+        ['dragenter', 'dragover'].forEach(evt => {
+          this._dropZone.addEventListener(evt, this._highlight, false);
+        });
+
+        ['dragleave', 'drop'].forEach(evt => {
+          this._dropZone.addEventListener(evt, this._unhighlight, false);
+        });
+
+        this._dropZone.addEventListener('drop', this._handleDrop, false);
+        this._dropZone.addEventListener('click', this._handleClick, false);
+      }
+
+      _handleClick = () => this._openFilePicker(_readFileAsText)
+
+      cleanupEventListeners() {
+        const events = ['dragenter', 'dragover', 'dragleave', 'drop'];
+        events.forEach(evt => {
+          this._dropZone?.removeEventListener(evt, this._preventDefaults, false);
+        });
+        ['dragenter', 'dragover'].forEach(evt => {
+          this._dropZone?.removeEventListener(evt, this._highlight, false);
+        });
+        ['dragleave', 'drop'].forEach(evt => {
+          this._dropZone?.removeEventListener(evt, this._unhighlight, false);
+        });
+        this._dropZone?.removeEventListener('drop', this._handleDrop, false);
+      }
+
+      _openFilePicker = () => {
+        const input = document.createElement('input');
+        input.type = 'file';
+        input.accept = 'image/*,.pdf';
+        input.style.display = 'none';
+
+        input.addEventListener('change', (e) => {
+          const file = e.target.files[0];
+          if (file) {
+            this.dispatchEvent(new CustomEvent('file-loaded', {
+              bubbles: true,
+              composed: true,
+              detail: { file }
+            }));
+          }
+          document.body.removeChild(input);
+        }, { once: true });
+
+        document.body.appendChild(input);
+        input.click();
+      }
+
+      _preventDefaults = (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+      }
+
+      _highlight = () => {
+        this._dropZone.classList.add('highlight');
+      }
+
+      _unhighlight = () => {
+        this._dropZone.classList.remove('highlight');
+      }
+
+      _handleDrop = async (event) => {
+        this._unhighlight();
+        const file = event.dataTransfer?.files?.[0];
+        if (!file) return;
+
+        try {
+          this.dispatchEvent(new CustomEvent('file-loaded', {
+            bubbles: true,
+            composed: true,
+            detail: { file }
+          }));
+        } catch (err) {
+          this.dispatchEvent(new CustomEvent('file-error', {
+            bubbles: true,
+            composed: true,
+            detail: { error: err, file }
+          }));
+        }
+      }
+    }
+
+    customElements.define('file-drop-zone', FileDropZone);
+
+    document.getElementById('myDropZone')?.addEventListener('file-loaded', async (e) => {
+      console.log('✅ File loaded:', e.detail.file.name);
+
+      const reader = new LazyAviFrameReader(e.detail.file, { chunkSize: 32768 });
+
+      // Process 1000-row CSV without loading entire file!
+      /* let rowCount = 0;
+       for await (const line of reader) {
+         rowCount++;
+         const cells = line.split(','); // CSV parsing
+         console.log(`Row ${rowCount}:`, cells[0]); // First column
+ 
+         if (rowCount >= 1000) break; // Early exit support
+       }*/
+
+      let frameCount = 0;
+
+      for await (const frame of reader) {
+        frameCount++;
+
+        console.log(`Кадр #${frame.index} (${frame.chunkId}): ${frame.data.byteLength} байт`);
+
+        if (frameCount >= 1000) {
+          break;
+        }
+      }
+
+      reader.reset();
+    });
+
+    const _readFileAsText = (file) => {
+      return new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(reader.result);
+        reader.onerror = () => reject(new DOMException('Problem parsing input file.', 'AbortError'));
+        reader.onabort = () => reject(new DOMException('File read cancelled', 'AbortError'));
+        reader.readAsText(file);
+      });
+    }
+
+    document.getElementById('myDropZone')?.addEventListener('file-error', (e) => {
+      console.error('❌ Error:', e.detail.error);
+    });
+  </script>
+</body>
+
+</html>
